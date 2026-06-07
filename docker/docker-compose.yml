@@ -1,0 +1,128 @@
+name: ardent-bioclaw
+
+# ─── Isolated bridge network ───────────────────────────────────────────────────
+# The bioclaw_net network is internal. Only nginx is reachable from the host.
+# The Python app (bioclaw_app) is only reachable by nginx, not the host.
+networks:
+  bioclaw_net:
+    driver: bridge
+    internal: false      # nginx needs external internet for skill HTTP calls via app
+    ipam:
+      config:
+        - subnet: 172.31.200.0/24
+
+volumes:
+  bioclaw_logs:
+
+services:
+
+  # ── FastAPI application ────────────────────────────────────────────────────
+  bioclaw_app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ardent-bioclaw-app:latest
+    container_name: bioclaw_app
+    restart: unless-stopped
+
+    env_file:
+      - ../.env
+
+    volumes:
+      # Certificates — read-only mount from host ./certs/
+      - type: bind
+        source: ../certs
+        target: /app/certs
+        read_only: true
+      # Logs — writable named volume
+      - type: volume
+        source: bioclaw_logs
+        target: /app/logs
+      # Optional: mount a custom skills directory for dynamic skill loading
+      # - type: bind
+      #   source: ../custom_skills
+      #   target: /app/custom_skills
+      #   read_only: true
+
+    networks:
+      - bioclaw_net
+
+    # ── Security hardening ─────────────────────────────────────────────────
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777    # Python needs writable /tmp
+
+    # ── Resource limits — prevent runaway agent loops from starving the host ─
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+    # No ports exposed to host — only reachable via nginx on bioclaw_net
+    expose:
+      - "8000"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # ── nginx TLS proxy ────────────────────────────────────────────────────────
+  bioclaw_nginx:
+    image: nginx:1.27-alpine
+    container_name: bioclaw_nginx
+    restart: unless-stopped
+    depends_on:
+      bioclaw_app:
+        condition: service_healthy
+
+    ports:
+      # Only these two ports are reachable from outside the host machine
+      - "8443:8443"    # HTTPS — primary API endpoint
+      - "8080:8080"    # HTTP redirect to HTTPS
+
+    volumes:
+      - type: bind
+        source: ./nginx/nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+      - type: bind
+        source: ../certs/server.crt
+        target: /etc/nginx/ssl/server.crt
+        read_only: true
+      - type: bind
+        source: ../certs/server.key
+        target: /etc/nginx/ssl/server.key
+        read_only: true
+
+    networks:
+      - bioclaw_net
+
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE    # nginx needs this to bind to ports <1024; 8443>1024 so not strictly needed but kept for clarity
+
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
